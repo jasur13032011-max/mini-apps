@@ -1,104 +1,73 @@
-Redis va Lua skripti yordamida ratelimit hamda vaqtinchalik ban (lockout) tizimini joriy etish usuli:
+Aiogram 3.x freymvorkida Outer Middleware va Inner Middleware xabarlarni qayta ishlash zanjirining (pipeline) turli bosqichlarida joylashgan.
 
-1. Lua skripti (rate_limiter.lua)
+Fikrni asoslash uchun:
 
-Ushbu skript atomik tarzda ishlaydi (Redis barcha buyruqlarni bitta ipda ketma-ket bajaradi):
+Outer Middleware – router yoki filtr xabarni qabul qilishidan oldin ishlaydi. Shuning uchun filtrga mos kelmagan (hech qanday handler ushlamagan) xabarlarda ham ishga tushadi.
 
-Lua
--- KEYS[1]: urinishlar kaliti (masalan, rate:user:123)
--- KEYS[2]: ban kaliti (masalan, ban:user:123)
--- ARGV[1]: ruxsat etilgan maks urinishlar soni (masalan, 3)
--- ARGV[2]: urinishlar oynasi TTL soniyalarda (masalan, 60)
--- ARGV[3]: ban davomiyligi TTL soniyalarda (masalan, 300)
+Inner Middleware – xabar barcha filtrlardan o'tib, mos handler topilgandan keyin va handler bajarilishidan oldin ishlaydi.
 
--- 1. Ban bor-yo'qligini tekshirish
-if redis.call("EXISTS", KEYS[2]) == 1 then
-    local ban_ttl = redis.call("TTL", KEYS[2])
-    return {0, "BANNED", ban_ttl}
-end
-
--- 2. Urinishlar sonini oshirish
-local current = redis.call("INCR", KEYS[1])
-
--- Birinchi urinish bo'lsa, TTL o'rnatamiz
-if current == 1 then
-    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))
-end
-
--- 3. Limitdan oshganini tekshirish
-if current > tonumber(ARGV[1]) then
-    -- Ban kalitini yaratish va TTL berish
-    redis.call("SET", KEYS[2], "1", "EX", tonumber(ARGV[3]))
-    -- Urinishlar kalitini o'chirish
-    redis.call("DEL", KEYS[1])
-    return {0, "BANNED_NOW", tonumber(ARGV[3])}
-end
-
-return {1, "ALLOWED", tonumber(ARGV[1]) - current}
-2. Ikkita alohida jarayonda foydalanish (Python / redis-py)
-
-Ikkala alohida process bir xil Redis serveriga va bir xil rate:user:123 hamda ban:user:123 kalitlariga murojaat qilsa, hisoblagich umumiy bo'ladi.
-
-Jarayon 1 (Process A):
+Ushbu farqni isbotlovchi namuna:
 
 Python
-import redis
-import time
+import logging
+import asyncio
+from aiogram import Bot, Dispatcher, types
+from aiogram.filters import Command
+from aiogram.dispatcher.middlewares.base import BaseMiddleware
 
-r = redis.Redis(host='localhost', port=6379, db=0)
+logging.basicConfig(level=logging.INFO)
 
-# Lua skriptini yuklash
-with open("rate_limiter.lua", "r") as f:
-    lua_script = f.read()
+# 1. Outer Middleware
+class TestOuterMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        print("\n🟢 [OUTER MIDDLEWARE] Xabar keldi (filtrdan oldin)")
+        return await handler(event, data)
 
-limiter = r.register_script(lua_script)
+# 2. Inner Middleware
+class TestInnerMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        print("🔵 [INNER MIDDLEWARE] Handler topildi, ishga tushmoqda")
+        return await handler(event, data)
 
-def make_request(user_id):
-    keys = [f"rate:user:{user_id}", f"ban:user:{user_id}"]
-    # Max: 3 ta urinish, Oyna: 60 soniya, Ban: 300 soniya
-    args = [3, 60, 300]
-    
-    allowed, status, detail = limiter(keys=keys, args=args)
-    print(f"[Process A] Status: {status.decode()}, Detail: {detail}")
+bot = Bot(token="YOUR_BOT_TOKEN")
+dp = Dispatcher()
 
-# 1-urinish
-make_request(user_id="101")
-# 2-urinish
-make_request(user_id="101")
-Jarayon 2 (Process B):
+# Middlewaredan ro'yxatdan o'tkazish
+# Outer middleware `.outer_middleware` orqali ulanadi:
+dp.message.outer_middleware(TestOuterMiddleware())
 
-Python
-import redis
+# Inner middleware oddiy `.middleware` orqali ulanadi:
+dp.message.middleware(TestInnerMiddleware())
 
-r = redis.Redis(host='localhost', port=6379, db=0)
 
-with open("rate_limiter.lua", "r") as f:
-    lua_script = f.read()
+# Faqat /start buyrug'i uchun ishlaydigan handler
+@dp.message(Command("start"))
+async def start_handler(message: types.Message):
+    print("🔴 [HANDLER] /start handleri bajarildi")
+    await message.answer("Salom!")
 
-limiter = r.register_script(lua_script)
+async def main():
+    await dp.start_polling(bot)
 
-def make_request(user_id):
-    keys = [f"rate:user:{user_id}", f"ban:user:{user_id}"]
-    args = [3, 60, 300]
-    
-    allowed, status, detail = limiter(keys=keys, args=args)
-    print(f"[Process B] Status: {status.decode()}, Detail: {detail}")
+if __name__ == "__main__":
+    asyncio.run(main())
+Konsoldagi natijalar va isbot
+1-holat: Botga noma'lum matn yuborilganda (masalan: "Salom" yoki "test")
+Xabar hesh qanday filtrga (masalan, /start buyrug'iga) mos kelmaydi:
 
-# Process A 2 ta urinish qilganidan so'ng, Process B 3- va 4-urinishlarni qiladi:
+Konsoldagi chiqqan log:
 
-# 3-urinish (Limitga yetdi)
-make_request(user_id="101")
+Plaintext
+🟢 [OUTER MIDDLEWARE] Xabar keldi (filtrdan oldin)
+Isbot: Outer middleware ishga tushdi, ammo Inner middleware va Handler ishlamadi. Chunki xabar filtrdan o'ta olmadi va handler topilmadi.
 
-# 4-urinish (3 ta urinishdan oshgani uchun BAN ishga tushadi)
-make_request(user_id="101")
-Natija:
+2-holat: Botga /start buyrug'i yuborilganda
+Xabar /start filtriga to'liq mos keladi:
 
-Process A (1-urinish): ALLOWED, qolgan urinish: 2
+Konsoldagi chiqqan log:
 
-Process A (2-urinish): ALLOWED, qolgan urinish: 1
-
-Process B (3-urinish): ALLOWED, qolgan urinish: 0
-
-Process B (4-urinish): BANNED_NOW, TTL: 300 (ban berildi)
-
-Keyingi har qanday murojaat: BANNED, TTL bo'yicha qolgan vaqt ko'rsatiladi.
+Plaintext
+🟢 [OUTER MIDDLEWARE] Xabar keldi (filtrdan oldin)
+🔵 [INNER MIDDLEWARE] Handler topildi, ishga tushmoqda
+🔴 [HANDLER] /start handleri bajarildi
+Isbot: Inner middleware faqat xatoyisiz mos kelgan handler topilgandan so'ng va bevosita handler chaqirilishidan oldin ishga tushdi.
