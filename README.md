@@ -1,147 +1,129 @@
-Telegram botda ko'p tillilikni (i18n/l10n) tashkillashtirish uchun Pythonda gettext moduli hamda aiogram middleware arxitekturasidan foydalaniladi.
-
-Quyida so'ralgan barcha 4 ta shartni bajaruvchi to'liq namuna keltirilgan:
-
-1. Til lug'atlari (Python dictionary ekvivalenti)
-locales.py fayli:
-
-Python
-# 1-shart: Kamida 3 ta matn kaliti
-# 2-shart: uz va ru tillari uchun alohida lug'atlar
-
-TRANSLATIONS = {
-    "uz": {
-        "welcome": "Xush kelibsiz!",
-        "settings": "Sozlamalar bo'limi",
-        "items_count": {
-            "one": "Sizda {count} ta buyum bor",
-            "other": "Sizda {count} ta buyum bor"
-        }
-    },
-    "ru": {
-        "welcome": "Добро пожаловать!",
-        "settings": "Раздел настроек",
-        "items_count": {
-            "one": "У вас {count} предмет",
-            "few": "У вас {count} предмета",
-            "many": "У вас {count} предметов",
-            "other": "У вас {count} предметов"
-        }
-    }
-}
-
-# 4-shart: ngettext (ko'plik shakli) funksiyasi
-def ngettext(lang: str, key: str, count: int) -> str:
-    lang_dict = TRANSLATIONS.get(lang, TRANSLATIONS["uz"])
-    plural_data = lang_dict.get(key, {})
-    
-    # Oddiy matn bo'lsa
-    if isinstance(plural_data, str):
-        return plural_data
-    
-    # Ko'plik qoidalari
-    if lang == "ru":
-        if count % 10 == 1 and count % 100 != 11:
-            form = "one"
-        elif 2 <= count % 10 <= 4 and not (12 <= count % 100 <= 14):
-            form = "few"
-        elif count % 10 == 0 or 5 <= count % 10 <= 9 or 11 <= count % 100 <= 14:
-            form = "many"
-        else:
-            form = "other"
-    else:  # uz
-        form = "one" if count == 1 else "other"
-        
-    template = plural_data.get(form, plural_data.get("other", ""))
-    return template.format(count=count)
-
-def gettext(lang: str, key: str) -> str:
-    lang_dict = TRANSLATIONS.get(lang, TRANSLATIONS["uz"])
-    return lang_dict.get(key, key)
-2. Middleware va Bot kodi
-main.py fayli:
+Graceful shutdown tizimini aiogram 3.x, aiohttp (health-check serveri uchun) va Python signal moduli yordamida tashkillashtirish kodi:
 
 Python
 import asyncio
 import logging
-from typing import Dict, Any
+import signal
+from aiohttp import web
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
-from aiogram.dispatcher.middlewares.base import BaseMiddleware
-
-from locales import gettext, ngettext
 
 logging.basicConfig(level=logging.INFO)
 
-# Ma'lumotlar bazasi simulyatsiyasi (DB)
-# Foydalanuvchilar tanlagan tili saqlanadi
-MOCK_USER_DB = {
-    12345678: "ru",  # Telegram tili uz bo'lsa ham, DB'da ru tanlangan
-}
+# Tizim holati (Shutdown boshlanganini kuzatish uchun)
+IS_SHUTTING_DOWN = False
 
-# 3-shart: Middleware DB'da saqlangan tilni language_code'dan ustun qo'yadi
-class LanguageMiddleware(BaseMiddleware):
-    async def __call__(self, handler, event, data: Dict[str, Any]):
-        user = event.from_user
-        selected_lang = None
-        
-        if user:
-            # 1. Avval DB'dan tekshiramiz
-            selected_lang = MOCK_USER_DB.get(user.id)
-            
-            # 2. Agar DB'da bo'lmasa, Telegram language_code'ini olamiz
-            if not selected_lang and user.language_code:
-                # Faqat qo'llab-quvvatlanadigan tillarni ajratamiz
-                selected_lang = "ru" if user.language_code.startswith("ru") else "uz"
-        
-        # Sukut bo'yicha "uz"
-        if not selected_lang:
-            selected_lang = "uz"
-            
-        # Tilni context (data) ga saqlaymiz
-        data["lang"] = selected_lang
-        return await handler(event, data)
-
+# Bot va Dispatcher
 bot = Bot(token="YOUR_BOT_TOKEN")
 dp = Dispatcher()
 
-# Middleware'ni ulash
-dp.message.outer_middleware(LanguageMiddleware())
+# ---------------------------------------------------------
+# 4. Health Check Server (aiohttp)
+# ---------------------------------------------------------
+async def health_ready_handler(request):
+    if IS_SHUTTING_DOWN:
+        # Shutdown boshlanganda 503 Service Unavailable qaytaradi
+        return web.Response(status=503, text="Service Unavailable: Server is shutting down")
+    return web.Response(status=200, text="OK")
 
-# Handlerlar
-@dp.message(Command("start"))
-async def start_handler(message: types.Message, lang: str):
-    # 1-matn kaliti: welcome
-    welcome_text = gettext(lang, "welcome")
-    await message.answer(f"{welcome_text}\n\nLanguage: {lang}")
+async def start_health_server():
+    app = web.Application()
+    app.router.add_get('/health/ready', health_ready_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, '0.0.0.0', 8080)
+    await site.start()
+    logging.info("Health-check server 8080-portda ishga tushdi (/health/ready)")
+    return runner
 
-@dp.message(Command("settings"))
-async def settings_handler(message: types.Message, lang: str):
-    # 2-matn kaliti: settings
-    settings_text = gettext(lang, "settings")
-    await message.answer(settings_text)
-
-@dp.message(Command("items"))
-async def items_handler(message: types.Message, lang: str):
-    # 3-matn kaliti va 4-shart: ngettext (ko'plik shakllari misoli)
-    # Sinov uchun 1, 3 va 5 ta buyumlar bilan tekshirib ko'ramiz
-    res1 = ngettext(lang, "items_count", 1)
-    res2 = ngettext(lang, "items_count", 3)
-    res3 = ngettext(lang, "items_count", 5)
+# ---------------------------------------------------------
+# 2. Joriy vazifani sun'iy kechikish bilan simulyatsiya qilish
+# ---------------------------------------------------------
+@dp.message(Command("task"))
+async def long_running_task(message: types.Message):
+    task_name = f"User-{message.from_user.id}"
+    logging.info(f"⏳ [{task_name}] Uzoq davom etadigan vazifa boshlandi...")
+    await message.answer("Vazifa bajarilmoqda, iltimos kuting...")
     
-    text = f"{res1}\n{res2}\n{res3}"
-    await message.answer(text)
+    # 7 soniyalik sun'iy kechikish
+    await asyncio.sleep(7)
+    
+    logging.info(f"✅ [{task_name}] Vazifa muvaffaqiyatli yakunlandi.")
+    await message.answer("Vazifa yakunlandi!")
+
+# ---------------------------------------------------------
+# Graceful Shutdown Mantig'i (1, 2, 3-shartlar)
+# ---------------------------------------------------------
+async def shutdown(loop, signal_name, health_runner, active_tasks):
+    global IS_SHUTTING_DOWN
+    logging.info(f"\n⚠️  {signal_name} signali qabul qilindi. Graceful shutdown boshlanmoqda...")
+    
+    # 4-shart: Health statusni 503 ga o'tkazish
+    IS_SHUTTING_DOWN = True
+    logging.info("🔴 /health/ready holati 503 ga o'tkazildi.")
+
+    # Yangi buyruqlarni qabul qilishni to'xtatish
+    await dp.stop_polling()
+    
+    # Ishlayotgan topshiriqlarni kutish
+    current_tasks = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task(loop)]
+    if current_tasks:
+        logging.info(f"⌛ {len(current_tasks)} ta faol vazifa yakunlanishi kutilmoqda...")
+        
+        # 3-shart: Timeout tugagach majburiy bekor qilish (5 soniya timeout)
+        try:
+            await asyncio.wait_for(asyncio.gather(*current_tasks, return_exceptions=True), timeout=5.0)
+            logging.info("✅ Barcha vazifalar to'liq yakunlandi.")
+        except asyncio.TimeoutError:
+            logging.warning("⏰ Timeout (5s) tugadi! Qolgan vazifalar majburiy bekor qilinmoqda...")
+            for task in current_tasks:
+                task.cancel()
+
+    # Health server va Bot sessiyasini yopish
+    await health_runner.cleanup()
+    await bot.session.close()
+    
+    logging.info("🛑 Tizim muvaffaqiyatli to'xtatildi.")
+    loop.stop()
 
 async def main():
+    loop = asyncio.get_running_loop()
+    
+    # Health check serverni yurgizish
+    health_runner = await start_health_server()
+
+    # 1-shart: SIGTERM va SIGINT signal handler'larini ro'yxatga olish
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(
+            sig,
+            lambda s=sig: asyncio.create_task(shutdown(loop, s.name, health_runner, None))
+        )
+
+    logging.info("🚀 Bot polling rejimida ishga tushdi...")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
-    asyncio.run(main())
-Bajarilgan shartlar:
-Kamida 3 ta matn kaliti: welcome, settings, items_count.
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        pass
+Kod qanday tekshiriladi:
+Joriy vazifani kutishni tekshirish:
 
-uz va ru lug'atlari: TRANSLATIONS lug'atida ikkala til uchun matnlar alohida saqlangan.
+Botni ishga tushiring va unga /task buyrug'ini yuboring (7 soniyalik kechikish boshlanadi).
 
-DB va language_code ustunligi: LanguageMiddleware sinfida birinchi o'rinda MOCK_USER_DB.get(user.id) orqali tekshiriladi. Agar foydalanuvchi DB'da mavjud bo'lsa, Telegram sozlamalaridagi language_code inobatga olinmaydi.
+Konsolda kill -SIGTERM <PID> yoki Ctrl+C bosing.
 
-ngettext misoli: /items buyrug'ida obyektlar soniga qarab (1, 3, 5) to'g'ri ko'plik shakli qaytariladi (rus tilida "1 предмет", "3 предмета", "5 предметов" kabi farqlanadi).
+Bot darhol yopilib ketmaydi, topshiriq yakunlanishini kutadi.
+
+Timeout va majburiy bekor qilish (Timeout enforcement):
+
+Vazifa 7 soniya davom etadi, ammo shutdown timeouti 5.0 soniya qilib belgilangan.
+
+5 soniya o'tgach, TimeoutError yuzaga keladi va task.cancel() orqali vazifa majburiy to'xtatilib, bot yopiladi.
+
+503 Health Check status:
+
+Oddiy holatda curl http://localhost:8080/health/ready -> 200 OK qaytaradi.
+
+Shutdown signali berilgan paytda curl http://localhost:8080/health/ready -> 503 Service Unavailable qaytaradi.
