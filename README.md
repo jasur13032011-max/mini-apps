@@ -1,6 +1,65 @@
-Multi-tenant Telegram bot arxitekturasini yaratish uchun bir nechta bot tokenlarini dinamik ravishda ro'yxatdan o'tkazish, ularni parallel yurgizish hamda ma'lumotlarni bot_id bo'yicha ajratish (isolation) talab etiladi.
+Telegram botda ko'p tillilikni (i18n/l10n) tashkillashtirish uchun Pythonda gettext moduli hamda aiogram middleware arxitekturasidan foydalaniladi.
 
-Quyida aiogram 3.x va asyncio kutubxonalari yordamida ushbu 4 ta shartni bajaradigan to'liq kod keltirilgan:
+Quyida so'ralgan barcha 4 ta shartni bajaruvchi to'liq namuna keltirilgan:
+
+1. Til lug'atlari (Python dictionary ekvivalenti)
+locales.py fayli:
+
+Python
+# 1-shart: Kamida 3 ta matn kaliti
+# 2-shart: uz va ru tillari uchun alohida lug'atlar
+
+TRANSLATIONS = {
+    "uz": {
+        "welcome": "Xush kelibsiz!",
+        "settings": "Sozlamalar bo'limi",
+        "items_count": {
+            "one": "Sizda {count} ta buyum bor",
+            "other": "Sizda {count} ta buyum bor"
+        }
+    },
+    "ru": {
+        "welcome": "Добро пожаловать!",
+        "settings": "Раздел настроек",
+        "items_count": {
+            "one": "У вас {count} предмет",
+            "few": "У вас {count} предмета",
+            "many": "У вас {count} предметов",
+            "other": "У вас {count} предметов"
+        }
+    }
+}
+
+# 4-shart: ngettext (ko'plik shakli) funksiyasi
+def ngettext(lang: str, key: str, count: int) -> str:
+    lang_dict = TRANSLATIONS.get(lang, TRANSLATIONS["uz"])
+    plural_data = lang_dict.get(key, {})
+    
+    # Oddiy matn bo'lsa
+    if isinstance(plural_data, str):
+        return plural_data
+    
+    # Ko'plik qoidalari
+    if lang == "ru":
+        if count % 10 == 1 and count % 100 != 11:
+            form = "one"
+        elif 2 <= count % 10 <= 4 and not (12 <= count % 100 <= 14):
+            form = "few"
+        elif count % 10 == 0 or 5 <= count % 10 <= 9 or 11 <= count % 100 <= 14:
+            form = "many"
+        else:
+            form = "other"
+    else:  # uz
+        form = "one" if count == 1 else "other"
+        
+    template = plural_data.get(form, plural_data.get("other", ""))
+    return template.format(count=count)
+
+def gettext(lang: str, key: str) -> str:
+    lang_dict = TRANSLATIONS.get(lang, TRANSLATIONS["uz"])
+    return lang_dict.get(key, key)
+2. Middleware va Bot kodi
+main.py fayli:
 
 Python
 import asyncio
@@ -8,102 +67,81 @@ import logging
 from typing import Dict, Any
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
+
+from locales import gettext, ngettext
 
 logging.basicConfig(level=logging.INFO)
 
-# ---------------------------------------------------------
-# 1. Tenantlar reestri (Kamida 2 ta bot tokeni)
-# ---------------------------------------------------------
-TENANTS_REGISTRY = [
-    {"bot_id": "tenant_bot_1", "token": "123456789:AAA_INVALID_TOKEN_EXAMPLE1"},
-    {"bot_id": "tenant_bot_2", "token": "987654321:BBB_INVALID_TOKEN_EXAMPLE2"}
-]
+# Ma'lumotlar bazasi simulyatsiyasi (DB)
+# Foydalanuvchilar tanlagan tili saqlanadi
+MOCK_USER_DB = {
+    12345678: "ru",  # Telegram tili uz bo'lsa ham, DB'da ru tanlangan
+}
 
-# ---------------------------------------------------------
-# Context va Logging Middleware (FSM/DB izolyatsiyasi uchun)
-# ---------------------------------------------------------
-class TenantContextMiddleware(BaseMiddleware):
-    def __init__(self, tenant_bot_id: str):
-        super().__init__()
-        self.tenant_bot_id = tenant_bot_id
-
+# 3-shart: Middleware DB'da saqlangan tilni language_code'dan ustun qo'yadi
+class LanguageMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data: Dict[str, Any]):
-        # Data obyektiga bot_id ni kiritamiz (Handler va FSM uchun)
-        data["tenant_bot_id"] = self.tenant_bot_id
+        user = event.from_user
+        selected_lang = None
         
-        user_id = event.from_user.id if event.from_user else "unknown"
+        if user:
+            # 1. Avval DB'dan tekshiramiz
+            selected_lang = MOCK_USER_DB.get(user.id)
+            
+            # 2. Agar DB'da bo'lmasa, Telegram language_code'ini olamiz
+            if not selected_lang and user.language_code:
+                # Faqat qo'llab-quvvatlanadigan tillarni ajratamiz
+                selected_lang = "ru" if user.language_code.startswith("ru") else "uz"
         
-        # 4-shart: Har bir DB/FSM yoki kiruvchi amalni bot_id bilan logga chiqarish
-        logging.info(
-            f"[TENANT_ISOLATION] BotID: {self.tenant_bot_id} | "
-            f"User: {user_id} | Action: {event.message.text if event.message else 'event'}"
-        )
-        
+        # Sukut bo'yicha "uz"
+        if not selected_lang:
+            selected_lang = "uz"
+            
+        # Tilni context (data) ga saqlaymiz
+        data["lang"] = selected_lang
         return await handler(event, data)
 
-# ---------------------------------------------------------
+bot = Bot(token="YOUR_BOT_TOKEN")
+dp = Dispatcher()
+
+# Middleware'ni ulash
+dp.message.outer_middleware(LanguageMiddleware())
+
 # Handlerlar
-# ---------------------------------------------------------
-dp = Dispatcher(storage=MemoryStorage())
-
-# 2-shart: /start javobida aynan qaysi bot_id orqali yozilganini ko'rsatish
 @dp.message(Command("start"))
-async def start_handler(message: types.Message, tenant_bot_id: str):
-    await message.answer(
-        f"Salom! Siz ushbu bot orqali bog'landingiz: <b>{tenant_bot_id}</b>",
-        parse_mode="HTML"
-    )
+async def start_handler(message: types.Message, lang: str):
+    # 1-matn kaliti: welcome
+    welcome_text = gettext(lang, "welcome")
+    await message.answer(f"{welcome_text}\n\nLanguage: {lang}")
 
-# ---------------------------------------------------------
-# Botlarni ishga tushirish funksiyasi
-# ---------------------------------------------------------
-async def start_tenant_bot(tenant: dict):
-    bot_id = tenant["bot_id"]
-    token = tenant["token"]
+@dp.message(Command("settings"))
+async def settings_handler(message: types.Message, lang: str):
+    # 2-matn kaliti: settings
+    settings_text = gettext(lang, "settings")
+    await message.answer(settings_text)
+
+@dp.message(Command("items"))
+async def items_handler(message: types.Message, lang: str):
+    # 3-matn kaliti va 4-shart: ngettext (ko'plik shakllari misoli)
+    # Sinov uchun 1, 3 va 5 ta buyumlar bilan tekshirib ko'ramiz
+    res1 = ngettext(lang, "items_count", 1)
+    res2 = ngettext(lang, "items_count", 3)
+    res3 = ngettext(lang, "items_count", 5)
     
-    # 3-shart: Bitta token xatosi ikkinchisini to'xtatmasligi uchun try/except
-    try:
-        bot = Bot(token=token)
-        
-        # Har bir bot uchun alohida dispatcher yaratamiz yoki middleware darajasida bot_id ni beramiz
-        tenant_dp = Dispatcher(storage=MemoryStorage())
-        tenant_dp.message.outer_middleware(TenantContextMiddleware(tenant_bot_id=bot_id))
-        tenant_dp.include_router(dp)
-        
-        # Bot tokenini tekshirib ko'ramiz
-        bot_info = await bot.get_me()
-        logging.info(f"✅ Bot muvaffaqiyatli ishga tushdi: @{bot_info.username} (ID: {bot_id})")
-        
-        await tenant_dp.start_polling(bot)
-
-    except Exception as e:
-        # Bitta bot to'xtasa yoki token xato bo'lsa, xatolik ushlanadi va boshqalar ishlashda davom etadi
-        logging.error(f"❌ '{bot_id}' botida xatolik yuz berdi va u to'xtatildi: {e}")
+    text = f"{res1}\n{res2}\n{res3}"
+    await message.answer(text)
 
 async def main():
-    tasks = []
-    
-    # 1-shart: Reestrdan tenantlarni o'qib, ularni parallel ishga tushirish
-    for tenant in TENANTS_REGISTRY:
-        logging.info(f"Reestrdan tenant o'qildi: {tenant['bot_id']}")
-        task = asyncio.create_task(start_tenant_bot(tenant))
-        tasks.append(task)
-    
-    # Barcha botlarni parallel ravishda kutamiz
-    await asyncio.gather(*tasks, return_exceptions=True)
+    await dp.start_polling(bot)
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        logging.info("Barcha botlar to'xtatildi.")
-Talablar bajarilishi bo'yicha tushuntirish:
-Tenantlar reestri: TENANTS_REGISTRY ro'yxati orqali kamida 2 ta bot ma'lumotlari o'qiladi va asyncio.create_task orqali alohida ishga tushiriladi.
+    asyncio.run(main())
+Bajarilgan shartlar:
+Kamida 3 ta matn kaliti: welcome, settings, items_count.
 
-bot_id ko'rsatish: TenantContextMiddleware orqali kelayotgan tenant_bot_id parametri /start handleriga uzatiladi va javob xabarida foydalanuvchiga ko'rsatiladi.
+uz va ru lug'atlari: TRANSLATIONS lug'atida ikkala til uchun matnlar alohida saqlangan.
 
-Xatolikka chidamlilik (Try/Except): start_tenant_bot ichidagi try/except bloki yaroqsiz token uchraganda logga xato chiqaradi, ammo asyncio.gather(*tasks, return_exceptions=True) tufayli boshqa to'g'ri tokenli botlar ishlashda davom etadi.
+DB va language_code ustunligi: LanguageMiddleware sinfida birinchi o'rinda MOCK_USER_DB.get(user.id) orqali tekshiriladi. Agar foydalanuvchi DB'da mavjud bo'lsa, Telegram sozlamalaridagi language_code inobatga olinmaydi.
 
-bot_id izolyatsiyasi va Logging: Kiruvchi har bir xabarga TenantContextMiddleware ishga tushadi va har bir FSM/DB/so'rov amali logida prefiks sifatida [TENANT_ISOLATION] BotID: <bot_id> ma'lumotlarini biriktirib boradi.
+ngettext misoli: /items buyrug'ida obyektlar soniga qarab (1, 3, 5) to'g'ri ko'plik shakli qaytariladi (rus tilida "1 предмет", "3 предмета", "5 предметов" kabi farqlanadi).
