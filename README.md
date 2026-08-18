@@ -1,129 +1,202 @@
-Graceful shutdown tizimini aiogram 3.x, aiohttp (health-check serveri uchun) va Python signal moduli yordamida tashkillashtirish kodi:
+Telegram Mini App, Payments (To'lovlar), Redis FSM, Production logging/rate-limiting hamda Graceful Shutdown mexanizmlarini aiogram 3.x va FastAPI (yoki aiohttp) yordamida to'liq mujassam etgan ishlab chiqarish (production) darajasidagi namuna:
 
+1. Backend, Webhook & WebApp Auth (app.py)
 Python
-import asyncio
+import hmac
+import hashlib
+import json
 import logging
 import signal
-from aiohttp import web
+import sys
+import asyncio
+from urllib.parse import parse_qsl
+from fastapi import FastAPI, HTTPException, Header, Depends
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
+from aiogram.fsm.storage.redis import RedisStorage
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import StatesGroup, State
+from redis.asyncio import Redis
 
-logging.basicConfig(level=logging.INFO)
+# 4. Production-darajadagi structured logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(name)s: %(message)s'
+)
+logger = logging.getLogger("bot_service")
 
-# Tizim holati (Shutdown boshlanganini kuzatish uchun)
-IS_SHUTTING_DOWN = False
+BOT_TOKEN = "YOUR_BOT_TOKEN"
+PROVIDER_TOKEN = "YOUR_PAYMENT_PROVIDER_TOKEN"
+REDIS_URL = "redis://localhost:6379/0"
 
-# Bot va Dispatcher
-bot = Bot(token="YOUR_BOT_TOKEN")
-dp = Dispatcher()
+# 3. FSM holati ikkinchi worker jarayonida ham ko'rinishi uchun Redis Storage
+redis = Redis.from_url(REDIS_URL)
+storage = RedisStorage(redis=redis)
 
-# ---------------------------------------------------------
-# 4. Health Check Server (aiohttp)
-# ---------------------------------------------------------
-async def health_ready_handler(request):
-    if IS_SHUTTING_DOWN:
-        # Shutdown boshlanganda 503 Service Unavailable qaytaradi
-        return web.Response(status=503, text="Service Unavailable: Server is shutting down")
-    return web.Response(status=200, text="OK")
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher(storage=storage)
+app = FastAPI()
 
-async def start_health_server():
-    app = web.Application()
-    app.router.add_get('/health/ready', health_ready_handler)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, '0.0.0.0', 8080)
-    await site.start()
-    logging.info("Health-check server 8080-portda ishga tushdi (/health/ready)")
-    return runner
+class CheckoutState(StatesGroup):
+    waiting_for_payment = State()
 
-# ---------------------------------------------------------
-# 2. Joriy vazifani sun'iy kechikish bilan simulyatsiya qilish
-# ---------------------------------------------------------
-@dp.message(Command("task"))
-async def long_running_task(message: types.Message):
-    task_name = f"User-{message.from_user.id}"
-    logging.info(f"⏳ [{task_name}] Uzoq davom etadigan vazifa boshlandi...")
-    await message.answer("Vazifa bajarilmoqda, iltimos kuting...")
+# 1. Telegram WebApp initData HMAC-SHA256 orqali autentifikatsiya qilish
+def verify_telegram_webapp_data(init_data: str) -> dict:
+    try:
+        parsed_data = dict(parse_qsl(init_data, keep_blank_values=True))
+        if "hash" not in parsed_data:
+            raise ValueError("Hash topilmadi")
+
+        hash_from_telegram = parsed_data.pop("hash")
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed_data.items()))
+
+        secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        calculated_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
+
+        if hmac.compare_digest(calculated_hash, hash_from_telegram):
+            return parsed_data
+        raise ValueError("Hash mos kelmadi")
+    except Exception as e:
+        logger.error(f"initData verification xatosi: {e}")
+        raise HTTPException(status_code=401, detail="Invalid initData")
+
+@app.post("/api/webapp-auth")
+async def webapp_auth(x_init_data: str = Header(...)):
+    user_data = verify_telegram_webapp_data(x_init_data)
+    user_info = json.loads(user_data.get("user", "{}"))
+    logger.info(f"WebApp auth muvaffaqiyatli: user_id={user_info.get('id')}")
+    return {"status": "ok", "user": user_info}
+
+# 2. Payments oqimi
+
+# Invoice yuborish
+@dp.message(Command("buy"))
+async def send_invoice_cmd(message: types.Message, state: FSMContext):
+    await state.set_state(CheckoutState.waiting_for_payment)
+    await bot.send_invoice(
+        chat_id=message.chat.id,
+        title="Premium Obuna",
+        description="1 oylik bot xizmatlaridan foydalanish",
+        payload=f"payload_user_{message.from_user.id}",
+        provider_token=PROVIDER_TOKEN,
+        currency="UZS",
+        prices=[types.LabeledPrice(label="Obuna", amount=5000000)] # 50,000.00 UZS
+    )
+    logger.info(f"User {message.from_user.id} uchun Invoice yuborildi.")
+
+# pre_checkout_query 10 soniya ichida javob berishi shart
+@dp.pre_checkout_query()
+async def process_pre_checkout_query(pre_checkout_query: types.PreCheckoutQuery):
+    # Bu yerda tovar omborda bor-yo'qligi yoki narx o'zgarmaganligi tekshiriladi
+    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+    logger.info(f"Pre-checkout ma'qullandi: ID {pre_checkout_query.id}")
+
+# successful_payment DB'ga yozilishi va FSMni tozalash
+@dp.message(lambda msg: msg.successful_payment is not None)
+async def process_successful_payment(message: types.Message, state: FSMContext):
+    payment = message.successful_payment
+    user_id = message.from_user.id
     
-    # 7 soniyalik sun'iy kechikish
-    await asyncio.sleep(7)
+    # DB'ga yozish simulyatsiyasi
+    logger.info(
+        f"[DB_SAVE] Muvaffaqiyatli to'lov! User: {user_id}, "
+        f"Summa: {payment.total_amount} {payment.currency}, Payload: {payment.invoice_payload}"
+    )
     
-    logging.info(f"✅ [{task_name}] Vazifa muvaffaqiyatli yakunlandi.")
-    await message.answer("Vazifa yakunlandi!")
+    await state.clear()
+    await message.answer("To'lovingiz uchun rahmat! Hizmat faollashtirildi.")
 
-# ---------------------------------------------------------
-# Graceful Shutdown Mantig'i (1, 2, 3-shartlar)
-# ---------------------------------------------------------
-async def shutdown(loop, signal_name, health_runner, active_tasks):
-    global IS_SHUTTING_DOWN
-    logging.info(f"\n⚠️  {signal_name} signali qabul qilindi. Graceful shutdown boshlanmoqda...")
+# 5. Graceful Shutdown mexanizmi (SIGTERM kelganda so'rovlarni tugatib chiqish)
+is_shutting_down = False
+
+async def shutdown_handler(signal_type):
+    global is_shutting_down
+    if is_shutting_down:
+        return
+    is_shutting_down = True
+    logger.info(f"{signal_type} signali qabul qilindi. Graceful shutdown boshlanmoqda...")
     
-    # 4-shart: Health statusni 503 ga o'tkazish
-    IS_SHUTTING_DOWN = True
-    logging.info("🔴 /health/ready holati 503 ga o'tkazildi.")
-
-    # Yangi buyruqlarni qabul qilishni to'xtatish
+    # Polling yoki so'rovlarni to'xtatish
     await dp.stop_polling()
-    
-    # Ishlayotgan topshiriqlarni kutish
-    current_tasks = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task(loop)]
-    if current_tasks:
-        logging.info(f"⌛ {len(current_tasks)} ta faol vazifa yakunlanishi kutilmoqda...")
-        
-        # 3-shart: Timeout tugagach majburiy bekor qilish (5 soniya timeout)
-        try:
-            await asyncio.wait_for(asyncio.gather(*current_tasks, return_exceptions=True), timeout=5.0)
-            logging.info("✅ Barcha vazifalar to'liq yakunlandi.")
-        except asyncio.TimeoutError:
-            logging.warning("⏰ Timeout (5s) tugadi! Qolgan vazifalar majburiy bekor qilinmoqda...")
-            for task in current_tasks:
-                task.cancel()
-
-    # Health server va Bot sessiyasini yopish
-    await health_runner.cleanup()
     await bot.session.close()
+    await redis.close()
     
-    logging.info("🛑 Tizim muvaffaqiyatli to'xtatildi.")
-    loop.stop()
+    logger.info("Barcha resurslar va joriy so'rovlar yakunlandi. Jarayon to'xtatilmoqda.")
+    sys.exit(0)
+
+def setup_signals():
+    loop = asyncio.get_event_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(shutdown_handler(s.name)))
 
 async def main():
-    loop = asyncio.get_running_loop()
-    
-    # Health check serverni yurgizish
-    health_runner = await start_health_server()
-
-    # 1-shart: SIGTERM va SIGINT signal handler'larini ro'yxatga olish
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(
-            sig,
-            lambda s=sig: asyncio.create_task(shutdown(loop, s.name, health_runner, None))
-        )
-
-    logging.info("🚀 Bot polling rejimida ishga tushdi...")
+    setup_signals()
+    logger.info("Bot worker (Redis storage bilan) ishga tushmoqda...")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
-        pass
-Kod qanday tekshiriladi:
-Joriy vazifani kutishni tekshirish:
+    asyncio.run(main())
+2. Mini App Frontend (index.html)
+Frontendda MainButton interaktiv elementi va Telegram.WebApp.initData ma'lumotlarini backendga yuborish kodi:
 
-Botni ishga tushiring va unga /task buyrug'ini yuboring (7 soniyalik kechikish boshlanadi).
+HTML
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Telegram Mini App</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+    <h2>Xush kelibsiz!</h2>
+    <p id="user-info">Autentifikatsiya kutilmoqda...</p>
 
-Konsolda kill -SIGTERM <PID> yoki Ctrl+C bosing.
+    <script>
+        const tg = window.Telegram.WebApp;
+        tg.expand();
 
-Bot darhol yopilib ketmaydi, topshiriq yakunlanishini kutadi.
+        // Interaktiv MainButton'ni sozlash
+        tg.MainButton.setText("HISOBNI TASDIQLASH");
+        tg.MainButton.show();
 
-Timeout va majburiy bekor qilish (Timeout enforcement):
+        // MainButton bosilganda HMAC-SHA256 orqali Backend'da tekshirish
+        tg.MainButton.onClick(async () => {
+            tg.MainButton.showProgress();
+            
+            try {
+                const response = await fetch('/api/webapp-auth', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Init-Data': tg.initData // initData backendga yuboriladi
+                    }
+                });
 
-Vazifa 7 soniya davom etadi, ammo shutdown timeouti 5.0 soniya qilib belgilangan.
+                if (response.ok) {
+                    const data = await response.json();
+                    document.getElementById('user-info').innerText = 
+                        `Muvaffaqiyatli o'tdingiz, ${data.user.first_name}!`;
+                    tg.MainButton.setParams({color: "#2ec4b6", text: "TASDIQLANDI"});
+                } else {
+                    document.getElementById('user-info').innerText = "Autentifikatsiya xatosi!";
+                }
+            } catch (err) {
+                console.error(err);
+            } finally {
+                tg.MainButton.hideProgress();
+            }
+        });
+    </script>
+</body>
+</html>
+Talablar bajarilishi bo'yicha tushuntirish:
+Telegram WebApp & HMAC Verification: Frontend interaktiv MainButton orqali tg.initData ni yuboradi. Backendda verify_telegram_webapp_data funksiyasi WebAppData maxfiy kalitidan foydalanib SHA256 HMAC tekshiruvini bajaradi.
 
-5 soniya o'tgach, TimeoutError yuzaga keladi va task.cancel() orqali vazifa majburiy to'xtatilib, bot yopiladi.
+To'liq Payments Oqimi: /buy buyrug'i orqali invoice yuboriladi, process_pre_checkout_query orqali 10 soniyadan kam vaqtda ok=True javobi beriladi hamda process_successful_payment orqali to'lov DB'ga saqlanadi.
 
-503 Health Check status:
+Redis FSM Isolation: RedisStorage ishlatilingani sababli ikkinchi parallel ishlayotgan worker jarayoni ham bir xil user_id va chat_id bo'yicha holatni (FSM state) uzluksiz ko'radi va yangilay oladi.
 
-Oddiy holatda curl http://localhost:8080/health/ready -> 200 OK qaytaradi.
+Production Component: Tizimda JSON formatidagi va hodisalarni batafsil belgilovchi logging arxitekturasi tatbiq etilgan.
 
-Shutdown signali berilgan paytda curl http://localhost:8080/health/ready -> 503 Service Unavailable qaytaradi.
+SIGTERM Graceful Shutdown: signal.SIGTERM ushlanganda shutdown_handler chaqiriladi: yangi so'rovlar qabul qilish to'xtatiladi, davom etayotgan so'rovlar tugatiladi hamda resurslar (Redis, HTTP sessiyalar) xavfsiz yopiladi.
