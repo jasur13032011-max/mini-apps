@@ -1,98 +1,104 @@
-Aiogram (yoki boshqa Telegram bot freymvorki) va Prometheus hamda Sentry integratsiyasi bo'yicha namunaviy kod:
+Redis va Lua skripti yordamida ratelimit hamda vaqtinchalik ban (lockout) tizimini joriy etish usuli:
 
-1. Sentry va Prometheus sozlamalari hamda Middleware
+1. Lua skripti (rate_limiter.lua)
+
+Ushbu skript atomik tarzda ishlaydi (Redis barcha buyruqlarni bitta ipda ketma-ket bajaradi):
+
+Lua
+-- KEYS[1]: urinishlar kaliti (masalan, rate:user:123)
+-- KEYS[2]: ban kaliti (masalan, ban:user:123)
+-- ARGV[1]: ruxsat etilgan maks urinishlar soni (masalan, 3)
+-- ARGV[2]: urinishlar oynasi TTL soniyalarda (masalan, 60)
+-- ARGV[3]: ban davomiyligi TTL soniyalarda (masalan, 300)
+
+-- 1. Ban bor-yo'qligini tekshirish
+if redis.call("EXISTS", KEYS[2]) == 1 then
+    local ban_ttl = redis.call("TTL", KEYS[2])
+    return {0, "BANNED", ban_ttl}
+end
+
+-- 2. Urinishlar sonini oshirish
+local current = redis.call("INCR", KEYS[1])
+
+-- Birinchi urinish bo'lsa, TTL o'rnatamiz
+if current == 1 then
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))
+end
+
+-- 3. Limitdan oshganini tekshirish
+if current > tonumber(ARGV[1]) then
+    -- Ban kalitini yaratish va TTL berish
+    redis.call("SET", KEYS[2], "1", "EX", tonumber(ARGV[3]))
+    -- Urinishlar kalitini o'chirish
+    redis.call("DEL", KEYS[1])
+    return {0, "BANNED_NOW", tonumber(ARGV[3])}
+end
+
+return {1, "ALLOWED", tonumber(ARGV[1]) - current}
+2. Ikkita alohida jarayonda foydalanish (Python / redis-py)
+
+Ikkala alohida process bir xil Redis serveriga va bir xil rate:user:123 hamda ban:user:123 kalitlariga murojaat qilsa, hisoblagich umumiy bo'ladi.
+
+Jarayon 1 (Process A):
 
 Python
-import logging
+import redis
 import time
-from aiogram import Bot, Dispatcher, types
-from aiogram.filters import Command
-from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.dispatcher.middlewares.base import BaseMiddleware
-from prometheus_client import Counter, Histogram, start_http_server
-import sentry_sdk
 
-# Sentry'ni ishga tushirish (DSN o'rniga o'zingiznikini qo'yasiz)
-sentry_sdk.init(
-    dsn="YOUR_SENTRY_DSN",
-    traces_sample_rate=1.0,
-)
+r = redis.Redis(host='localhost', port=6379, db=0)
 
-logging.basicConfig(level=logging.INFO)
+# Lua skriptini yuklash
+with open("rate_limiter.lua", "r") as f:
+    lua_script = f.read()
 
-# Prometheus Metrikalari
-REQUEST_COUNTER = Counter(
-    'bot_requests_total',
-    'Jami kelgan so'rovlar soni',
-    ['handler', 'status']
-)
+limiter = r.register_script(lua_script)
 
-REQUEST_DURATION_HISTOGRAM = Histogram(
-    'bot_request_duration_seconds',
-    'So'rovlarni qayta ishlash davomiyligi (soniyada)',
-    ['handler']
-)
+def make_request(user_id):
+    keys = [f"rate:user:{user_id}", f"ban:user:{user_id}"]
+    # Max: 3 ta urinish, Oyna: 60 soniya, Ban: 300 soniya
+    args = [3, 60, 300]
+    
+    allowed, status, detail = limiter(keys=keys, args=args)
+    print(f"[Process A] Status: {status.decode()}, Detail: {detail}")
 
-# Context va Metrics Middleware
-class MetricsAndContextMiddleware(BaseMiddleware):
-    async def __call__(self, handler, event, data):
-        start_time = time.time()
-        handler_name = data.get("handler").callback.__name__ if data.get("handler") else "unknown"
-        
-        user_id = event.from_user.id if event.from_user else None
-        chat_id = event.chat.id if hasattr(event, "chat") and event.chat else None
-        
-        # Sentry context'ga bog'lash
-        with sentry_sdk.configure_scope() as scope:
-            if user_id:
-                scope.set_user({"id": user_id})
-            if chat_id:
-                scope.set_tag("chat_id", chat_id)
-            
-            status = "success"
-            try:
-                result = await handler(event, data)
-                return result
-            except Exception as e:
-                status = "error"
-                sentry_sdk.capture_exception(e)
-                logging.error(f"Sentry'ga yuborilgan xatolik: {e}")
-                raise e
-            finally:
-                duration = time.time() - start_time
-                REQUEST_COUNTER.labels(handler=handler_name, status=status).inc()
-                REQUEST_DURATION_HISTOGRAM.labels(handler=handler_name).observe(duration)
-2. Bot Handler'lari va Serverni yurgizish
+# 1-urinish
+make_request(user_id="101")
+# 2-urinish
+make_request(user_id="101")
+Jarayon 2 (Process B):
 
 Python
-bot = Bot(token="YOUR_BOT_TOKEN")
-dp = Dispatcher(storage=MemoryStorage())
+import redis
 
-# Middleware'ni ulash
-dp.message.middleware(MetricsAndContextMiddleware())
+r = redis.Redis(host='localhost', port=6379, db=0)
 
-@dp.message(Command("start"))
-async def start_handler(message: types.Message):
-    await message.answer("Bot ishlamoqda!")
+with open("rate_limiter.lua", "r") as f:
+    lua_script = f.read()
 
-# Qasddan xatolik chiqaruvchi handler
-@dp.message(Command("error"))
-async def error_handler(message: types.Message):
-    # Bu xatolik Middleware orqali tutib olinadi va Sentry'ga yuboriladi
-    raise ValueError("Qasddan chiqarilgan test xatoligi!")
+limiter = r.register_script(lua_script)
 
-async def main():
-    # Prometheus uchun /metrics HTTP serverini 8000-portda berish
-    start_http_server(8000)
-    logging.info("Prometheus metrics server 8000-portda ishga tushdi (/metrics)")
+def make_request(user_id):
+    keys = [f"rate:user:{user_id}", f"ban:user:{user_id}"]
+    args = [3, 60, 300]
     
-    await dp.start_polling(bot)
+    allowed, status, detail = limiter(keys=keys, args=args)
+    print(f"[Process B] Status: {status.decode()}, Detail: {detail}")
 
-if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())
-Tekshirish usuli:
+# Process A 2 ta urinish qilganidan so'ng, Process B 3- va 4-urinishlarni qiladi:
 
-/metrics endpointini tekshirish uchun brauzerda yoki curl http://localhost:8000/metrics orqali metrikalar chiqayotganini ko'rishingiz mumkin.
+# 3-urinish (Limitga yetdi)
+make_request(user_id="101")
 
-Botga /error buyrug'ini yuborganingizda, konsolda xatolik logi ko'rinadi va Sentry panelida ushbu xatolik hamda unga biriktirilgan user_id va chat_id ma'lumotlari paydo bo'ladi.
+# 4-urinish (3 ta urinishdan oshgani uchun BAN ishga tushadi)
+make_request(user_id="101")
+Natija:
+
+Process A (1-urinish): ALLOWED, qolgan urinish: 2
+
+Process A (2-urinish): ALLOWED, qolgan urinish: 1
+
+Process B (3-urinish): ALLOWED, qolgan urinish: 0
+
+Process B (4-urinish): BANNED_NOW, TTL: 300 (ban berildi)
+
+Keyingi har qanday murojaat: BANNED, TTL bo'yicha qolgan vaqt ko'rsatiladi.
